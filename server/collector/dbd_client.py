@@ -15,8 +15,10 @@ The API uses:
 import json
 import base64
 import gzip
+import os
 import zlib
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -26,7 +28,51 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives import hashes
 
 
-class WAFBlocked(RuntimeError):
+# --- Stop rule (owner decision 2026-11-25) -----------------------------------
+# The first 403 / 429 / challenge page from DBD stops ALL DBD traffic from this
+# machine for 6 hours: no retry, no second route. The client enforces it itself,
+# so every caller (the weekly crawl, a manual probe, a restarted unit) is held off
+# by the same marker. Retrying into a block is what turned one refusal into 24
+# on 2026-11-29 and 2026-12-06.
+#
+# The marker's mtime is the moment of the refusal; its text says what was refused.
+# dbd_cooldown.sh reads the same file. Delete it to lift a cooldown early.
+WAF_EXIT = 75  # EX_TEMPFAIL: what a stage exits with when DBD refused it
+
+
+def cooldown_file() -> Path:
+    return Path(os.environ.get("DBD_COOLDOWN_FILE")
+                or Path.home() / "app" / "state" / "dbd-waf-cooldown")
+
+
+def cooldown_seconds() -> int:
+    return int(os.environ.get("DBD_COOLDOWN_SECONDS") or 6 * 3600)
+
+
+def cooldown_remaining() -> float:
+    """Seconds left in the current cooldown, 0 when none is active."""
+    try:
+        started = cooldown_file().stat().st_mtime
+    except OSError:
+        return 0.0
+    return max(0.0, started + cooldown_seconds() - time.time())
+
+
+def start_cooldown(reason: str) -> None:
+    path = cooldown_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+    path.write_text(f"{stamp} {reason}\n", encoding="utf-8")
+
+
+class SourceRefused(RuntimeError):
+    """
+    DBD (or the gateway in front of it) refused us. Base class for every refusal
+    that triggers the stop rule; callers that must stop catch this one.
+    """
+
+
+class WAFBlocked(SourceRefused):
     """
     Imperva refused the request — the gateway in front of DBD, not DBD itself.
 
@@ -43,6 +89,14 @@ class WAFBlocked(RuntimeError):
 
 class APIError(RuntimeError):
     """DBD answered, and said no. A token refresh may well fix it."""
+
+
+class RateLimited(SourceRefused):
+    """HTTP 429. Under the stop rule this ends the run; it is not slowed and retried."""
+
+
+class CooldownActive(SourceRefused):
+    """Not sent at all: an earlier refusal on this machine is still cooling down."""
 
 
 class DBDClient:
@@ -113,6 +167,8 @@ class DBDClient:
         """
         if status_code == 200:
             return
+        if status_code == 429:
+            raise RateLimited(f"429 Client Error: Too Many Requests on {path}")
         is_json = "application/json" in content_type or "application/problem+json" in content_type
         if status_code in (401, 403):
             if is_json:
@@ -127,9 +183,32 @@ class DBDClient:
         s += '=' * (-len(s) % 4)
         return base64.urlsafe_b64decode(s)
 
+    def _send(self, method: str, path: str, **kwargs) -> requests.Response:
+        """
+        Every request to DBD goes through here, so the stop rule cannot be skipped:
+        nothing is sent during a cooldown, and the first refusal starts one.
+        """
+        left = cooldown_remaining()
+        if left > 0:
+            raise CooldownActive(
+                f"not sent: DBD cooldown active for another {left / 60:.0f} min "
+                f"({cooldown_file()})"
+            )
+        kwargs.setdefault("timeout", self.REQUEST_TIMEOUT)
+        r = self.session.request(method, f"{self.BASE}{path}", **kwargs)
+        try:
+            self.classify_response(r.status_code, r.headers.get("content-type", ""), path)
+            # Imperva can also answer 200 with its challenge page instead of data.
+            if r.status_code == 200 and "text/html" in r.headers.get("content-type", "") \
+                    and b"_Incapsula_Resource" in r.content:
+                raise WAFBlocked(f"200 challenge page: Imperva WAF block on {path}")
+        except SourceRefused as exc:
+            start_cooldown(str(exc))
+            raise
+        return r
+
     def _refresh_token(self):
-        r = self.session.post(f"{self.BASE}/api/refresh", timeout=self.REQUEST_TIMEOUT)
-        self.classify_response(r.status_code, r.headers.get("content-type", ""), "/api/refresh")
+        r = self._send("POST", "/api/refresh")
         r.raise_for_status()
         data = r.json()
         self.token = data["idToken"]
@@ -160,9 +239,7 @@ class DBDClient:
 
     def _request(self, method: str, path: str, **kwargs) -> dict:
         self._ensure_token()
-        kwargs.setdefault("timeout", self.REQUEST_TIMEOUT)
-        r = self.session.request(method, f"{self.BASE}{path}", **kwargs)
-        self.classify_response(r.status_code, r.headers.get("content-type", ""), path)
+        r = self._send(method, path, **kwargs)
         r.raise_for_status()
         obj = r.json()
         if "ct" in obj:

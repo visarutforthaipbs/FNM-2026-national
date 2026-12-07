@@ -15,6 +15,10 @@ StandardError=append:/home/visarut298/app/logs/dbd-run-all.log
 # persistent failure does not become a hot loop against DBD.
 Restart=on-failure
 RestartSec=300
+# Exit 75 = DBD refused us (403 / 429 / challenge page). The stop rule says no
+# retry for 6 hours, so systemd must not restart into the block. Before this line
+# a single refusal became 24 restarts on 2026-11-29 and again on 2026-12-06.
+RestartPreventExitStatus=75
 
 [Install]
 WantedBy=multi-user.target

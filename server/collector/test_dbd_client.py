@@ -11,11 +11,115 @@ refreshes — which is what kept us blocked on 2026-08-12.
 from __future__ import annotations
 
 import json
+import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
-from dbd_client import APIError, DBDClient, WAFBlocked
+from dbd_client import (APIError, CooldownActive, DBDClient, RateLimited,
+                        SourceRefused, WAFBlocked, cooldown_remaining)
+
+
+class _FakeResponse:
+    def __init__(self, status: int, content_type: str, body: bytes = b"{}"):
+        self.status_code = status
+        self.headers = {"content-type": content_type}
+        self.content = body
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise RuntimeError(f"{self.status_code} Client Error")
+
+    def json(self):
+        return json.loads(self.content)
+
+
+class _FakeSession:
+    """Counts what would have gone over the wire; answers from a script."""
+
+    def __init__(self, *responses: _FakeResponse):
+        self.responses = list(responses)
+        self.sent = 0
+        self.headers = {}
+
+    def request(self, method, url, **kwargs):
+        self.sent += 1
+        return self.responses.pop(0)
+
+
+class StopRuleTests(unittest.TestCase):
+    """The first refusal stops every later request from this machine for 6 h."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.marker = Path(self.tmp.name) / "state" / "dbd-waf-cooldown"
+        self._env = {k: os.environ.get(k) for k in ("DBD_COOLDOWN_FILE", "DBD_COOLDOWN_SECONDS")}
+        os.environ["DBD_COOLDOWN_FILE"] = str(self.marker)
+        os.environ.pop("DBD_COOLDOWN_SECONDS", None)
+
+    def tearDown(self):
+        for k, v in self._env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self.tmp.cleanup()
+
+    def _client(self, *responses) -> DBDClient:
+        client = DBDClient.__new__(DBDClient)  # no token refresh, no network
+        client.session = _FakeSession(*responses)
+        return client
+
+    def test_waf_block_writes_the_marker_and_holds_every_later_request(self):
+        client = self._client(_FakeResponse(403, "text/html"))
+        with self.assertRaises(WAFBlocked):
+            client._send("POST", "/api/refresh")
+        self.assertTrue(self.marker.exists())
+        self.assertIn("Imperva WAF block on /api/refresh", self.marker.read_text())
+        self.assertGreater(cooldown_remaining(), 6 * 3600 - 60)
+        # A second client (a restarted unit, a manual probe) sends nothing.
+        other = self._client(_FakeResponse(200, "application/json"))
+        with self.assertRaises(CooldownActive):
+            other._send("POST", "/api/refresh")
+        self.assertEqual(other.session.sent, 0)
+        self.assertEqual(client.session.sent, 1)
+
+    def test_429_also_starts_the_cooldown(self):
+        client = self._client(_FakeResponse(429, "text/html"))
+        with self.assertRaises(RateLimited):
+            client._send("GET", "/api/v1/x")
+        self.assertTrue(self.marker.exists())
+
+    def test_200_challenge_page_is_a_block(self):
+        page = b"<html><script src='/_Incapsula_Resource?x=1'></script></html>"
+        client = self._client(_FakeResponse(200, "text/html; charset=utf-8", page))
+        with self.assertRaises(WAFBlocked):
+            client._send("GET", "/api/v1/x")
+        self.assertTrue(self.marker.exists())
+
+    def test_cooldown_expires_after_six_hours(self):
+        self.marker.parent.mkdir(parents=True)
+        self.marker.write_text("old refusal\n")
+        old = time.time() - 6 * 3600 - 5
+        os.utime(self.marker, (old, old))
+        self.assertEqual(cooldown_remaining(), 0)
+        client = self._client(_FakeResponse(200, "application/json"))
+        self.assertEqual(client._send("GET", "/api/v1/x").status_code, 200)
+        self.assertEqual(client.session.sent, 1)
+
+    def test_auth_error_does_not_start_a_cooldown(self):
+        # A JSON 403 is DBD saying "token stale" — curable, not a refusal.
+        client = self._client(_FakeResponse(403, "application/json"))
+        with self.assertRaises(APIError):
+            client._send("GET", "/api/v1/x")
+        self.assertFalse(self.marker.exists())
+
+    def test_server_errors_do_not_start_a_cooldown(self):
+        client = self._client(_FakeResponse(502, "text/html"))
+        response = client._send("GET", "/api/v1/x")
+        self.assertEqual(response.status_code, 502)
+        self.assertFalse(self.marker.exists())
 
 
 class ClassifyResponseTests(unittest.TestCase):
@@ -41,10 +145,22 @@ class ClassifyResponseTests(unittest.TestCase):
         self.assertIsNone(DBDClient.classify_response(200, "application/json", "/api/v1/x"))
 
     def test_other_statuses_are_left_to_the_caller(self):
-        # 429 and 5xx keep flowing to raise_for_status, so the rate limiter's
-        # existing "429 means slow down" handling is untouched.
-        for status in (429, 500, 502):
+        # 5xx keeps flowing to raise_for_status.
+        for status in (500, 502):
             self.assertIsNone(DBDClient.classify_response(status, "text/html", "/api/v1/x"))
+
+    def test_429_is_a_refusal_under_the_stop_rule(self):
+        # Owner decision 2026-11-25: the first 429 stops DBD traffic for 6 hours,
+        # it is no longer slowed down and retried. The message keeps "429" for
+        # callers that still test for it.
+        with self.assertRaises(RateLimited) as ctx:
+            DBDClient.classify_response(429, "text/html", "/api/v1/x")
+        self.assertIn("429", str(ctx.exception))
+        self.assertIsInstance(ctx.exception, SourceRefused)
+
+    def test_waf_block_is_a_source_refusal(self):
+        with self.assertRaises(SourceRefused):
+            DBDClient.classify_response(403, "text/html", "/api/refresh")
 
     def test_messages_stay_matchable_by_existing_callers(self):
         """Callers test `"403" in str(exc)`; both branches must keep saying so."""

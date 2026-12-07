@@ -12,8 +12,31 @@ if [ -z "${DATABASE_URL:-}" ]; then
     export DATABASE_URL
 fi
 cd "$REPO/server/collector"
+# shellcheck source=dbd_cooldown.sh
+. "$REPO/server/collector/dbd_cooldown.sh"
 
 echo "================ dbd_run_all $(date -Is) ================"
+
+if dbd_cooldown_active; then
+    echo "COOLDOWN: DBD refused this machine ($(cat "$DBD_COOLDOWN_FILE"))."
+    echo "No DBD traffic until $(dbd_cooldown_until). Skipping this run; nothing sent."
+    exit 0
+fi
+
+# Run a stage that talks to DBD. A refusal (exit $DBD_WAF_EXIT) ends the whole
+# run at once: no later stage, and no systemd restart (RestartPreventExitStatus).
+# Any other failure keeps its old meaning — exit non-zero and let systemd retry.
+run_dbd_stage() {
+    local rc=0
+    "$PY" "$@" || rc=$?
+    if [ "$rc" -eq "$DBD_WAF_EXIT" ]; then
+        dbd_cooldown_start "refused during $1"
+        echo "WAF STOP: $1 was refused by DBD. Cooldown until $(dbd_cooldown_until); no retry."
+        echo "=== dbd_run_all stopped $(date -Is) (exit $DBD_WAF_EXIT) ==="
+        exit "$DBD_WAF_EXIT"
+    fi
+    return "$rc"
+}
 
 while pgrep -f "venv/bin/python dbd_resolve.py" >/dev/null 2>&1; do
     echo "$(date -Is) waiting for an existing resolver to finish"
@@ -48,13 +71,15 @@ else
 fi
 
 echo "--- stage 1: resolve operator names to juristic ids ---"
-"$PY" dbd_resolve.py --input operators.tsv --rate 1.2 --workers 3
+# One stream at 0.5 req/s = the shared DBD conditions (2026-11-25): one stream per
+# machine, at least 2 s between calls.
+run_dbd_stage dbd_resolve.py --input operators.tsv --rate 0.5 --workers 1
 
 echo "--- stage 2: load canonical matches into Postgres ---"
 "$PY" dbd_load.py
 
 echo "--- stage 3: fill missing profile, committee and partner endpoints ---"
-"$PY" dbd_detail.py --rate 1.2
+run_dbd_stage dbd_detail.py --rate 0.5
 
 echo "--- stage 4: reload evidence after detail collection ---"
 "$PY" dbd_load.py

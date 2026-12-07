@@ -69,7 +69,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from dbd_client import DBDClient  # noqa: E402
+from dbd_client import DBDClient, SourceRefused, WAF_EXIT  # noqa: E402
 from dbd_archive import (  # noqa: E402
     latest_match_records,
     operator_key,
@@ -204,6 +204,10 @@ class RateLimiter:
 
 
 _local = threading.local()
+
+# Set by the first refusal in this run. Every worker checks it before sending, so
+# one block ends the crawl instead of costing one refused request per operator.
+STOP = threading.Event()
 
 
 def client_for_thread() -> DBDClient:
@@ -354,11 +358,26 @@ def failure_outcome(error: Exception | str | None) -> str:
     forever or silently converting them to ``no_match``.
     """
     message = str(error or "")
+    # A gateway block (or a request we never sent because of one) says nothing
+    # about the name. Recorded as source_blocked it would be settled for good and
+    # never retried, which is what happened to one operator on 2026-11-29.
+    if "Imperva WAF block" in message or message.startswith("not sent:"):
+        return "error"
     if "400 Client Error" in message:
         return "invalid_name"
     if "403 Client Error" in message:
         return "source_blocked"
     return "error"
+
+
+def is_gateway_refusal(rec: dict) -> bool:
+    """
+    A WAF block that an older version stored as ``source_blocked``. It is not a
+    property of the name, so the resolver treats it as unsettled and retries it.
+    Genuine name-specific 403s (no "Imperva" in the error) stay settled.
+    """
+    return (rec.get("outcome") == "source_blocked"
+            and "Imperva WAF block" in str(rec.get("error") or ""))
 
 
 def split_legal_form(oname: str) -> tuple[str | None, str]:
@@ -582,12 +601,18 @@ def search_once(query: str, limiter: RateLimiter | None,
 
     last_error = None
     for attempt in (1, 2):
+        if STOP.is_set():
+            raise SourceRefused("not sent: an earlier request in this run was refused")
         limiter.acquire()
         try:
             payload = client_for_thread().search(query)
             archive_response(query, payload)
             limiter.ok()
             return payload, None, False
+        except SourceRefused:
+            # Stop rule: no retry, and no other worker sends after this either.
+            STOP.set()
+            raise
         except Exception as exc:
             last_error = exc
             throttled = "429" in str(exc)
@@ -633,7 +658,7 @@ def resolve(rows: list[tuple[str, str, int]], limit: int | None, refresh: bool,
         current, physical_lines, invalid_lines = latest_match_records(MATCHES)
         for rec in current:
             key = operator_key(rec.get("oname"))
-            if rec.get("outcome") == "error":
+            if rec.get("outcome") == "error" or is_gateway_refusal(rec):
                 errored.add(key)
             else:
                 done.add(key)
@@ -662,6 +687,8 @@ def resolve(rows: list[tuple[str, str, int]], limit: int | None, refresh: bool,
 
     # Results are written by this thread only, so the append-only matches file
     # stays consistent without a second lock.
+    refused: SourceRefused | None = None
+    skipped = 0
     with MATCHES.open("a", encoding="utf-8") as out:
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
             futures = {
@@ -671,6 +698,13 @@ def resolve(rows: list[tuple[str, str, int]], limit: int | None, refresh: bool,
             for n, fut in enumerate(concurrent.futures.as_completed(futures), 1):
                 try:
                     rec = fut.result()
+                except SourceRefused as exc:
+                    # No record: the operator stays unsettled and is picked up by
+                    # the first run after the cooldown. Queued workers see STOP and
+                    # raise without sending, so the rest drain in moments.
+                    refused = refused or exc
+                    skipped += 1
+                    continue
                 except Exception as exc:
                     oname, province, count = futures[fut]
                     logger.warning(f"worker failed for {oname!r}: {exc}")
@@ -694,6 +728,12 @@ def resolve(rows: list[tuple[str, str, int]], limit: int | None, refresh: bool,
                     )
 
     elapsed = time.monotonic() - started
+    if refused is not None:
+        logger.error(
+            f"🛑 DBD refused this run — stopped, no retry ({refused}). "
+            f"{skipped:,} operators left unsettled for the next run."
+        )
+        raise refused
     logger.info("=" * 60)
     for k, v in sorted(stats.items(), key=lambda kv: -kv[1]):
         logger.info(f"  {k:<16} {v:>8,}")
@@ -879,4 +919,9 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except SourceRefused as exc:
+        # dbd_run_all.sh reads WAF_EXIT as "refused: stop, do not retry".
+        logger.error(f"🛑 stopping on DBD refusal: {exc}")
+        sys.exit(WAF_EXIT)

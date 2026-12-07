@@ -49,7 +49,7 @@ import psycopg2
 import psycopg2.extras
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from dbd_client import DBDClient  # noqa: E402
+from dbd_client import DBDClient, SourceRefused, WAF_EXIT  # noqa: E402
 from dbd_resolve import RateLimiter  # noqa: E402
 from dbd_archive import redact_sensitive, write_gzip_json_atomic  # noqa: E402
 
@@ -175,7 +175,12 @@ def main() -> int:
         f"out of {len(all_companies):,} linked juristic entities"
     )
 
-    client = DBDClient()
+    # Building a client asks /api/refresh for a token — a request to DBD, and the
+    # one Imperva guards most closely. With nothing to fetch, do not send it: on
+    # 2026-11-29 and 2026-12-06 this line alone drew every refusal of the week.
+    if not targets:
+        logger.info("nothing to fetch — no request sent to DBD")
+    client = DBDClient() if targets else None
     limiter = RateLimiter(args.rate)
     stats = {"profile": 0, "committees": 0, "partners": 0, "financials": 0, "errors": 0, "cached": 0}
 
@@ -202,6 +207,11 @@ def main() -> int:
                     archive(jp_no, kind, payloads[kind])
                     limiter.ok()
                     break
+                except SourceRefused:
+                    # Stop rule: not this company, not the next one. Companies
+                    # finished so far are committed; this one is re-targeted next
+                    # run because one of its endpoint archives is still missing.
+                    raise
                 except Exception as exc:
                     throttled = "429" in str(exc)
                     limiter.penalise(hard=throttled)
@@ -285,4 +295,9 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except SourceRefused as exc:
+        # dbd_run_all.sh reads WAF_EXIT as "refused: stop, do not retry".
+        logger.error(f"🛑 stopping on DBD refusal: {exc}")
+        sys.exit(WAF_EXIT)

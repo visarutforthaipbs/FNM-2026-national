@@ -17,6 +17,13 @@ export DATABASE_URL="$(grep '^DATABASE_URL=' "$REPO/server/.env" | cut -d= -f2-)
 exec >>"$LOG" 2>&1
 echo "================ chain started $(date -Is) ================"
 
+# shellcheck source=dbd_cooldown.sh
+. "$REPO/server/collector/dbd_cooldown.sh"
+if dbd_cooldown_active; then
+    echo "COOLDOWN: DBD refused this machine ($(cat "$DBD_COOLDOWN_FILE")); nothing sent until $(dbd_cooldown_until)."
+    exit 0
+fi
+
 # Wait for the resolver. Match the python process specifically: matching the
 # whole command line also matches this script's own shell, which is how an
 # earlier kill hit a wrapper and left the real crawler running.

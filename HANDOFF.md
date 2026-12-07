@@ -1270,3 +1270,83 @@ hypothesis. `factories` itself is safe (upsert + `last_seen_in_feed`, §12.3);
   floor and needs the owner's sign-off) — are written up in
   `INVESTIGATION-2026-10-19-DIW-FEED.md` §11. Recommended first step: leave
   the guard alone until the canary has spoken.
+
+
+## 14. Session — 2026-12-07: one refusal, twenty-four restarts — the DBD stop rule
+
+### 14.1 What happened
+
+On Sunday 2026-11-29 and again on 2026-12-06, `dbd-collect` ran into the same
+wall. Its first request — the token refresh `dbd_detail.py` sends from
+`DBDClient()` at line 178 — was refused:
+
+```
+dbd_client.WAFBlocked: 403 Client Error: Imperva WAF block on /api/refresh (content-type=text/html)
+```
+
+The stage exited 1, `Restart=on-failure` brought it back 5 minutes later, and
+`dbd-stall-check` added a restart of its own whenever the log went quiet for
+20 minutes. On 12-06 the unit started 25 times between 04:52 and 07:03
+(`NRestarts=24`); on 11-29 it ran 04:55 → 07:06. Each cycle meant another
+refused request at Imperva. The 25th run "succeeded" only because by then
+the block had lifted and there was nothing to fetch. `~/dbd-archive` got no
+new detail files either week. The weekly report of 11-30 counted the restarts
+as "working as intended". They were not.
+
+Two more defects sat under the loop:
+
+- `dbd_detail.py` built a client — one `/api/refresh` call — even with 0
+  targets. Every refusal on 12-06 came from a run that needed nothing.
+- `dbd_resolve.failure_outcome` mapped any "403 Client Error" to
+  `source_blocked`, a *settled* outcome. One operator hit by the 11-29 gateway
+  block was stored that way and would never be retried, although the block
+  said nothing about the name.
+
+### 14.2 The rule (owner decision 2026-11-25, via collectors-manager)
+
+One stream per machine, ≥ 2 s between calls. **The first 403 / 429 /
+challenge page stops all DBD traffic for 6 hours — no retry, no second route.**
+No CAPTCHA solving, no proxies, no logins. sev01 has no shared gate, so the
+job enforces this itself.
+
+### 14.3 What changed
+
+| Layer | Change |
+|---|---|
+| `dbd_client.py` | Every request goes through `_send()`. The first refusal (`WAFBlocked`, new `RateLimited` for 429, or a 200 Imperva challenge page) writes `~/app/state/dbd-waf-cooldown`. While that file is < 6 h old, `_send()` raises `CooldownActive` **without sending**. All three are subclasses of `SourceRefused`. JSON 401/403 (stale token) and 5xx are not refusals. |
+| `dbd_resolve.py` | The first `SourceRefused` sets a run-wide `STOP` event: no retry, no further operator, nothing recorded. The process exits 75. Gateway blocks now map to `error`, not `source_blocked`. Old records like that (`is_gateway_refusal`) are re-queued. |
+| `dbd_detail.py` | No client is built, and so no `/api/refresh` is sent, when there are 0 targets. `SourceRefused` → exit 75, no retry. |
+| `dbd_cooldown.sh` (new) | Shared shell helpers (`dbd_cooldown_active` / `_until` / `_start`), using the same marker file. |
+| `dbd_run_all.sh` | Skips the whole run (exit 0, nothing sent) during a cooldown. A stage exiting 75 ends the run at once with exit 75. Rates are now `--rate 0.5 --workers 1` (was 1.2 / 3). |
+| `dbd_stall_check.sh`, `dbd_chain.sh` | Do nothing during a cooldown. |
+| `dbd-collect.service` | `RestartPreventExitStatus=75`, so systemd does not restart into a block. Other failures still retry as before. Installed and `daemon-reload`ed. |
+
+Exit 75 is `EX_TEMPFAIL`. To lift a cooldown early, delete the marker and say
+why here.
+
+### 14.4 How it was proven (no request to DBD)
+
+- `test_dbd_client.py` (18): the marker is written on 403-HTML / 429 / challenge
+  page; a second client then sends 0 requests; the marker expires at 6 h; JSON 403
+  and 502 do not start it.
+- `test_dbd_stop_rule.py` (3): 200 queued operators against a refusing fake →
+  ≤ 3 requests and 0 lines in `matches.jsonl`. An old Imperva `source_blocked`
+  record is retried; a genuine name 403 is not.
+- `test_dbd_stop_rule.sh` (16 checks, a stub python runs every stage): a refusal
+  → exit 75, marker written, nothing after. Restart inside the cooldown → exit 0,
+  no stage runs. Stall check → no `systemctl`. Marker > 6 h → full run. Plain
+  failure → exit 1, no marker.
+- Real entry point with a marker present and a dead proxy set: `dbd_resolve.py`
+  exited 75 with 0 lines written; `DBDClient()` refused locally.
+- `test_dbd_archive.py` and `test_dbd_match.py` are unchanged and still green
+  (4 + 16).
+
+### 14.5 Still open
+
+- **This stops the hammering; it does not restore collection.** The old
+  `requests` client is refused by fingerprint (collectors-manager: browser-page
+  `fetch` works on their Mac, untested on Linux or from another IP). Until a
+  route works from sev01, expect each Sunday run to send one refused request,
+  stop, and exit 75 — the unit will show `failed`. That is the honest state.
+  The weekly report should say "DBD refused, stopped per rule", not RED-fix-it.
+- Ownership data on the site (DBD matches) stays as last collected.

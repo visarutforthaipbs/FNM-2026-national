@@ -11,6 +11,12 @@
 # Every stage is resumable, so restarting costs only the work in flight.
 set -uo pipefail
 
+# Never restart into a DBD cooldown: a restart is exactly the retry the stop rule
+# forbids (dbd_cooldown.sh).
+# shellcheck source=dbd_cooldown.sh
+. "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/dbd_cooldown.sh"
+dbd_cooldown_active && exit 0
+
 STALL_MINUTES=20
 MATCHES=/home/visarut298/dbd-archive/matches.jsonl
 DETAIL=/home/visarut298/dbd-archive/detail
