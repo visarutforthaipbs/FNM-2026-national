@@ -1260,16 +1260,133 @@ hypothesis. `factories` itself is safe (upsert + `last_seen_in_feed`, §12.3);
   ~40,000 factories that DIW's own dashboard counts as operating? Not ours to
   answer; the dashboard publishes the contact for exactly this case:
   **02-430-6316 ต่อ 2504** (กรณีข้อมูลไม่ถูกต้อง).
-- **The rebuild window is still a hypothesis.** A canary (`~/app/diw_canary.sh`
-  on sev01, self-removing crontab line) samples `Sum_Factory_Local` every
-  180 s from 02:10 → 03:45 ICT on 2026-10-20 into
-  `~/app/logs/diw-canary-2026-10-20.log` (~29 samples). Its harvest, and the
-  window it pins, get appended here.
+- **The rebuild window is NOT pinned — the canary night was lost** (§13.6).
+  The 2026-10-20 canary returned 0 usable samples; the production logs
+  (§13.6) point the same way as the hypothesis but do not prove a mechanism.
+  Do not re-run the same canary expecting a different answer without reading
+  §13.6 first.
 - **Fix options** — move `diw-collector.timer` into the measured window, or a
   two-state baseline in `collect.py` (which is by definition changing the
   floor and needs the owner's sign-off) — are written up in
-  `INVESTIGATION-2026-10-19-DIW-FEED.md` §11. Recommended first step: leave
-  the guard alone until the canary has spoken.
+  `INVESTIGATION-2026-10-19-DIW-FEED.md` §11. The collector guard has since been
+  fixed by `d5fcd63` (§13.6 item 4) and is no longer failing — so this is
+  now a *correctness* question (which population do we want?), not an
+  outage.
+
+### 13.6 Canary harvest, 2026-12-11 — the night was lost; the production logs answer more
+
+Harvested 52 days late (task t_c498d320, run on 2026-12-11). Figures below
+were recounted from `~/diw-archive/manifest.jsonl` (644 entries) and
+`~/app/logs/{collector,sync,diw-canary}-*.log` on sev01 that day.
+
+**1. The canary produced no data.** `diw-canary-2026-10-20.log` has 19 samples
+(02:12 → 03:46 ICT, 3,300 B, start and `=== diw canary end 03:49:52 ===` lines
+both present, crontab line self-removed). **All 19 are `rc=28 http=000`** —
+`curl: (28) Failed to connect to openapi.industry.go.th port 443 after
+~135 s`. The script worked; the host was unreachable. Not 29 samples because
+each timed-out attempt cost ~135 s + the 180 s sleep.
+
+**2. It was not the canary, and not just the canary.** The same night, all
+three independent consumers failed to connect to the same host:
+- `collector-2026-10-20.log` 02:35 → 02:46 — `0/5 collected`, five
+  `ConnectTimeoutError`. This is why the manifest has **no entry for the
+  night of Oct 20** (Oct 19 → Oct 21 gap).
+- `sync-2026-10-20.log` 03:11 → 03:22 — five `⏱️ Timeout fetching … (>300s)`,
+  `fetched: 0` on every endpoint.
+- the canary, as above.
+
+So `openapi.industry.go.th:443` was unreachable from sev01 for at least
+02:10 → 03:46 ICT on 2026-10-20 (the DIW side or the path to it — I could not tell
+which; the host answers `HTTP 200` in 0.05 s on 2026-12-11. The same sync log
+also shows `git pull failed` and `git push failed` that night, which is the
+then-known untracked-files/push-leg breakage, not a network symptom). That is also a free data point for a *different* open question:
+a DIW outage on the collector's night **does** surface as `fetch_error`, not
+as a truncation reject.
+
+**3. What the production logs show instead (Oct 7 → Dec 11).**
+Two samplers hit `Sum_Factory_Local` every night — the collector at 02:30–02:46
+(manifest `rows`) and `factory-sync` at 03:03–03:18 (sync-log `fetched`).
+Classifying ≥ 200,000 rows as FULL (217,660–217,800), else NARROW (~178k):
+
+- **Collector (02:3x):** FULL **once** (2026-10-09 02:31, 217,661). NARROW on
+  every other manifest entry (65 entries since Oct 7: 51 `ok`, 14 `truncated`).
+- **Sync (03:0x):** 62 nights with a `Sum_Factory_Local` SUCCESS line; **FULL on
+  15 of them** — 2026-10-08, 10-09, 10-19, 10-24, 10-28, 10-30, 11-01, 11-07,
+  11-10, 11-11, 11-15, 12-02, 12-03, 12-04, 12-06 — every FULL fetch between
+  **03:05 and 03:18** ICT; last seen **2026-12-06 (217,800)**. The matching
+  `Factory_Operation_Permit` count is 274,4xx on those nights (e.g. 12-06:
+  274,458) vs 233,840 on NARROW nights.
+- On 14 of those 15 FULL nights the collector, ~30 min earlier, had seen
+  NARROW. So **FULL is intermittent (15/62 sync nights), not nightly, and it
+  is not a one-day event** — see the conflict with the `d5fcd63` commit
+  message in item 4.
+- This matches §13.2's "two populations minutes apart in one run" and is
+  *consistent with* a window around 03:05–03:18, but it shows only that
+  02:3x-NARROW / 03:0x-FULL happens on some nights. It does not show *why*
+  some nights and not others, and the two samplers differ in more than time
+  (code path, retries, timeouts). **Treat the window as a lead, not a
+  finding.** There is no sample between 02:46 (collector end) and 03:03
+  (earliest sync start) on any night except the lost canary night, so the
+  window's start edge is unmeasured.
+- `fetched` is not strictly comparable across samplers: manifest `rows` is
+  the collector's CSV parse, sync `fetched` is the pipeline's. Both count
+  records, not lines.
+
+**4. The collector's guard was fixed deliberately, on a different
+explanation than §13.2 — the two accounts conflict.** The collector's
+rejects did not stop at Oct 19: **14 `truncated` manifest rows, Oct 10 → Oct 24**
+(plus Oct 20, a `fetch_error` outage night with no manifest row — item 2), then
+`ok` on every night from **2026-10-25** through 2026-12-11 (51 ok). What
+changed is commit **`d5fcd63` (2026-10-24 16:27 ICT, committed via the sev01 nightly push;
+the message says "By collectors-manager on owner approval 2026-10-24")**:
+`collect.py` now floors against the **median of the last 7 accepted
+snapshots** (`REFERENCE_WINDOW = 7`) instead of the single latest accepted
+one. On 2026-10-25 that window was `[180136, 180095, 180080, 180080, 179901,
+179763, 217661]` → median 180,080 → floor 162,072, and NARROW's 178,882
+cleared it. **`MIN_ROW_RATIO` is still 0.90 — untouched.** The FULL snapshot
+did not return to the collector.
+
+  *Conflict to settle, not settle by guesswork:* the `d5fcd63` message
+  explains the trip as **"a one-day DIW batch (39,679 rows, LAST_UPDATE
+  2026-10-07) published on 2026-10-09 and withdrawn the next day."** That
+  agrees with §13.3's number (39,679 of the 40,409 absent ids are also absent
+  Oct 7) but **not with "withdrawn":** sev01's own sync logs fetched FULL on
+  14 later nights through 2026-12-06 (item 3). The fix is sound either way —
+  a median of 7 is not moved by one outlier, a real 50 % truncation is still
+  rejected, and it was verified offline on its own commit — but the cause in
+  the commit message is incomplete. FULL is still being served, just not at
+  the collector's time.
+
+**5. The sync-side swap is still happening.** `factory-sync` keeps ingesting
+whichever state it sees (`pipeline.py` absolute floors, §13.4 — unchanged):
+Oct 25 `Factory_Operation_Permit` 233,840 (NARROW) → Oct 30 274,443 (FULL) →
+Nov 1 274,444 → Nov 15 274,450. On **2026-12-11** the run is in a third mode:
+`Business_Location` and `Factory_Operation_Permit` returned **HTTP 500**, and
+`Sum_Factory_Local` / `Sum_Status_Factory_Local` returned **12 records each**
+(vs ≥ 100,000 required) — the staging breaker aborted both, `factory_statistics`
+untouched, `Factory_Data` (232,578 → 228,035 factories) upserted. The
+export on that run still reports 62,656 mapped / 63,384 active.
+**Not investigated this session** — see §13.7.
+
+### 13.7 Open items added by the harvest
+
+- **DIW semantics escalation — I found no record it was sent** (02-430-6316
+  ต่อ 2504, §13.5). The harvest makes it *more* pressing: the NARROW population is now
+  the one the *collector's archive* holds as its baseline since Oct 25, while
+  the *DB* holds whichever state the 03:0x sync happened to see.
+- **Nightly archive vs DB disagree by design.** Archive (collector, 02:3x) is
+  NARROW on every night but one since Oct 7; DB (sync, 03:0x) is FULL on 15 of
+  62 sampled nights. Whichever is
+  right, they should not be quietly different populations.
+- **2026-12-11 sync degraded mode** (§13.6 item 5): HTTP 500 on two endpoints and
+  12-row statistics payloads. One night; check `sync-2026-12-12.log` before
+  deciding whether it is a DIW incident or a pattern. Do not re-run
+  `pipeline.py` against the live DB (rule: `--test` first, `SYNC_DEACTIVATE`
+  stays `dry`).
+- **If a canary is re-run**, add a probe at the *pipeline's* time (03:03–03:18)
+  and log the TCP connect result separately, so an outage night is
+  distinguishable from a quiet one. The 2026-10-20 script wrote a clear
+  `rc=28` line per attempt, so that part worked.
 
 
 ## 14. Session — 2026-12-07: one refusal, twenty-four restarts — the DBD stop rule
