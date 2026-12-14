@@ -1,5 +1,5 @@
 {
- "generated_at": "2026-12-14 03:08:03",
+ "generated_at": "2026-12-15 03:19:02",
  "source": "DPT PLLU_ALL (municipal) + PLLU_VIEW/PLLU_PROV (provincial land use) + TOWNPLAN/TP_MAIN (provincial extents), via dpt.plan_polygon",
  "factories_tested": 62656,
  "inside_a_dpt_zone": 46186,
