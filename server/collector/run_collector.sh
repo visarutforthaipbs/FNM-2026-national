@@ -53,7 +53,10 @@ mirror_to_nas() {
     while IFS= read -r blob; do
         [ -n "$blob" ] || continue
         base=$(basename "$blob")
-        if printf '%s\n' "$present" | grep -qxF "$base"; then
+        # Here-string, not `printf | grep -q`: grep -q exits on the first hit, printf
+        # then fails with EPIPE, and under pipefail the test reads as "absent" — so
+        # ~270 blobs already on the NAS were re-copied every night (to 2026-12-14).
+        if grep -qxF "$base" <<<"$present"; then
             continue
         fi
         missing+=("$blob")
