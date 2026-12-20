@@ -20,5 +20,6 @@ RestartSec=300
 # a single refusal became 24 restarts on 2026-11-29 and again on 2026-12-06.
 RestartPreventExitStatus=75
 
-[Install]
-WantedBy=multi-user.target
+# No [Install] section: started ONLY by dbd-collect.timer. Until 2026-12-21 this
+# unit was WantedBy=multi-user.target, so every reboot launched an unscheduled DBD
+# crawl (the 05:30 boot on 12-21 sent one more refused call to Imperva).
