@@ -1,3 +1,6 @@
+# PAUSED since 2026-12-28 (owner-approved; see HANDOFF.md section 15).
+# Do NOT `systemctl enable` this timer without the owner's OK. Persistent=true:
+# enabling it after a missed Sunday can start a run at once.
 [Unit]
 Description=Run the full DBD collection weekly
 Documentation=https://github.com/visarutforthaipbs/FNM-2026-national/blob/main/COLLECTORS.md

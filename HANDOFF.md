@@ -1467,3 +1467,32 @@ why here.
   stop, and exit 75 — the unit will show `failed`. That is the honest state.
   The weekly report should say "DBD refused, stopped per rule", not RED-fix-it.
 - Ownership data on the site (DBD matches) stays as last collected.
+
+
+## 15. Session — 2026-12-28: weekly DBD collection paused
+
+The owner approved pausing the weekly DBD job. lighthouse-ops did it at about
+14:20 +07: `dbd-collect.timer` disabled and stopped, the failed mark on
+`dbd-collect.service` cleared. No code or data changed; `diw-collector` and
+`factory-sync` still run nightly.
+
+**Why.** DBD refused every run from 2026-12-13 to 12-27 (Imperva 403 on
+`/api/refresh`), and only 2 operator names were waiting.
+
+**While paused.**
+- New factory operators get no DBD match.
+- The local load, report and audit steps in `dbd_run_all.sh` do not run either.
+- Ownership data on the site stays as last collected. Do not quote the
+  2026-12-06 `fetched_at` stamps as its age: those are reload stamps. The newest
+  search response is from 2026-11-22, the newest detail file from 2026-10-04,
+  and most detail rows date from around 2026-08-10.
+- `dbd-stall-check` still runs every 10 minutes. It exits when `dbd-collect` is
+  not active, so it cannot restart a paused job.
+
+**Resuming needs the owner's OK.** The timer has `Persistent=true`, so enabling
+it after a missed Sunday can start a run straight away: have a working route and
+tell collectors-manager first. This supersedes section 14.5's "expect exit 75
+every Sunday".
+
+**Not approved.** harvest-forge is drafting an attended import; a browser route
+on sev01 was proposed. Neither is approved or deployed.
